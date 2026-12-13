@@ -54,11 +54,16 @@ Each invocation creates a private directory below `RUNNER_TEMP`. Outputs are
 the directory without a completed report; an older report is never substituted.
 
 Supervised command execution is unavailable. Every nonempty `plan` value fails
-clearly before the auditor is launched, on both supported platforms.
+clearly before the auditor is launched, on all supported platforms.
 
-The bundled installer retains the producer's fixed signing, attestation,
-provenance, checksum and platform checks. Ordinary installation supports Linux
-x86-64 and Apple Silicon macOS. This repository does not publish auditor binaries.
+The installer checks asset availability and the checksum before downloading
+verification tools. Through `v1.7.1` it requires the workflow signature and GitHub
+attestation. From `v1.7.2` onward it requires the producer's pinned release key,
+cosign bundle and v2 provenance, including the requested tag and platform.
+Missing or invalid assets leave the previous installation untouched. The Action
+still defaults to `v1.7.1`. Linux x86-64, Linux ARM64 and Apple Silicon macOS
+each require published artifacts for that platform. Fixture tests do not qualify
+a new public release. This repository does not publish auditor binaries.
 HTTPS downloads allow at most four attempts, with a 15-second connection timeout
 and a 60-second limit per attempt. Partial transfers are discarded before retry,
 and exhausted retries leave an existing installation unchanged. Verification
@@ -74,7 +79,6 @@ verifier/auditor fixtures are labeled in the tests.
 
 This repository's own CI no longer runs on GitHub Actions. GitHub is a
 publishing mirror; CI runs on the forge and our own hosts, and releases are
-built and signed on our servers. A separate change introduces key-based release
-signing. The Action itself still runs in consumers' GitHub workflows.
+built and signed on our servers. The Action itself still runs in consumers' GitHub workflows.
 
 Report vulnerabilities privately through the [producer security advisories](https://github.com/neverhuman/jankurai/security/advisories/new).

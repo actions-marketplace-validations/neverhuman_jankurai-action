@@ -13,6 +13,10 @@
       "command": "bash scripts/ci-local.sh required",
       "purpose": "verify the installer's fixed signing, attestation and checksum checks"
     },
+    "release-keys/": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify each pinned release-signing key's sha256 is recomputed from the committed key file and covers only the releases it signs"
+    },
     "scripts/": {
       "command": "bash scripts/ci-local.sh required",
       "purpose": "exercise the score, policy, freshness and installer contracts"

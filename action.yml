@@ -45,6 +45,9 @@ outputs:
   report-directory:
     description: "Fresh audit artifacts; upload with if: always() to retain failed-run evidence"
     value: ${{ steps.audit.outputs.report-directory }}
+  hub-summary:
+    description: "Compact <=4 KiB hub-summary.json sidecar for Jarvis / Admiralty Hub ingestion"
+    value: ${{ steps.audit.outputs.hub-summary }}
 
 runs:
   using: "composite"
