@@ -6,4 +6,4 @@ provider = "jeryu"
 
 [[lane]]
 name = "required"
-command = "npm test"
+command = "just required"

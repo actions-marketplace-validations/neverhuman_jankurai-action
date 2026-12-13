@@ -10,20 +10,29 @@ import test from 'node:test';
 
 const installer = path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), 'jankurai-installer.sh');
 const sha256 = value => createHash('sha256').update(value).digest('hex');
-// `signer` is the repository the fixture assets were signed under; the installer
-// must derive the same identity from the requested repository and tag, because the
-// hub was renamed after v1.7.1 and Sigstore certificates keep the old name.
-function fixture(t, platform = 'linux', { version = '1.7.0', signer = 'neverhuman/jankurai' } = {}) {
+const KEY = 'jankurai-release-2026.pub', KEY_BYTES = 'fixture release public key\n';
+const keySigned = version => { const [a, b, c] = version.split('.').map(Number); return a * 1e6 + b * 1e3 + c > 1007001; };
+// `signer` is the repository keyless (<= v1.7.1) fixture assets were signed under;
+// the installer must derive the same identity from the requested repository and tag.
+// Later versions are key-signed: a release key pinned in the installer by SHA-256.
+function fixture(t, platform = 'linux', { version = '1.7.1', signer = 'neverhuman/jankurai' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'release-ci-test-')), tools = path.join(root, 'tools');
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(tools);
-  const target = platform === 'linux' ? 'x86_64-unknown-linux-gnu' : 'aarch64-apple-darwin';
+  // The fixture executables use require, even inside an ESM checkout.
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+  const arm = platform === 'linux-arm64';
+  const target = arm ? 'aarch64-unknown-linux-gnu' : platform === 'linux' ? 'x86_64-unknown-linux-gnu' : 'aarch64-apple-darwin';
   const stem = `jankurai-${version}-${target}`, asset = `${stem}.tar.gz`, commit = '4'.repeat(40);
   const payload = { jankurai: `#!/bin/sh\nprintf "jankurai ${version}\\n"\n`, 'family.lock': 'family fixture', 'Cargo.lock': 'cargo fixture', LICENSE: 'MIT' };
-  const provenance = { schema: 'jankurai.release/v1', repository: `https://github.com/${signer}`, commit, target, version,
-    family_lock_sha256: sha256(payload['family.lock']), cargo_lock_sha256: sha256(payload['Cargo.lock']) };
+  const signing = keySigned(version) ? 'key' : 'keyless';
+  const provenance = signing === 'key'
+    ? { schema: 'jankurai.release/v2', repository: 'https://github.com/neverhuman/jankurai-audit', commit, tree: '6'.repeat(40),
+      tag: `v${version}`, target, version, family_lock_sha256: sha256(payload['family.lock']), cargo_lock_sha256: sha256(payload['Cargo.lock']) }
+    : { schema: 'jankurai.release/v1', repository: `https://github.com/${signer}`, commit, target, version,
+      family_lock_sha256: sha256(payload['family.lock']), cargo_lock_sha256: sha256(payload['Cargo.lock']) };
   const tool = (name, source) => fs.writeFileSync(path.join(tools, name), '#!/usr/bin/env node\n' + source, { mode: 0o755 });
-  tool('uname', `console.log(process.argv[2] === '-s' ? '${platform === 'linux' ? 'Linux' : 'Darwin'}' : '${platform === 'linux' ? 'x86_64' : 'arm64'}');`);
+  tool('uname', `console.log(process.argv[2] === '-s' ? '${platform !== 'macos' ? 'Linux' : 'Darwin'}' : '${arm ? 'aarch64' : platform === 'linux' ? 'x86_64' : 'arm64'}');`);
   tool('curl', "const fs=require('node:fs'),path=require('node:path'),a=process.argv; const url=a.find(x=>x.startsWith('https:')); fs.appendFileSync(path.join(process.env.FIXTURE_ROOT,'fetched.log'),url+'\\n'); fs.copyFileSync(path.join(process.env.FIXTURE_ROOT,url.split('/').at(-1)),a[a.indexOf('-o')+1]);");
   const gh = `const a=process.argv; const value=k=>a[a.indexOf(k)+1];
     if(a[2]!=='attestation' || a[3]!=='verify') throw new Error('API access forbidden');
@@ -31,23 +40,32 @@ function fixture(t, platform = 'linux', { version = '1.7.0', signer = 'neverhuma
     if(['--cert-identity','--cert-identity-regex','--signer-repo','--signer-workflow'].filter(flag=>a.includes(flag)).length!==1) throw new Error('mutually exclusive GitHub verification flags');
     if(!a.includes('--bundle') || !a.includes('--deny-self-hosted-runners') || value('--cert-identity')!==process.env.FIXTURE_IDENTITY || value('--cert-oidc-issuer')!=='https://token.actions.githubusercontent.com' || value('--repo')!==process.env.FIXTURE_REPO || value('--source-ref')!=='refs/tags/v'+process.env.FIXTURE_VERSION || value('--source-digest')!==process.env.FIXTURE_COMMIT || value('--signer-digest')!==process.env.FIXTURE_COMMIT) throw new Error('attestation identity mismatch');
     if(process.env.ATTESTATION_FAILURE) throw new Error('attestation rejected');`;
-  const cosign = `const a=process.argv; if(a[a.indexOf('--certificate-identity')+1]!==process.env.FIXTURE_IDENTITY || a[a.indexOf('--certificate-oidc-issuer')+1]!=='https://token.actions.githubusercontent.com') throw new Error('wrong signature identity'); if(process.env.SIGNATURE_FAILURE) throw new Error('signature rejected');`;
-  const archiveRoot = `gh_2.100.0_${platform === 'linux' ? 'linux_amd64' : 'macOS_arm64'}`;
+  const cosign = `const fs=require('node:fs'),a=process.argv,value=k=>a[a.indexOf(k)+1];
+    if(a.includes('--key')){
+      if(a.some(x=>x.startsWith('--certificate'))) throw new Error('mixed key and keyless verification');
+      if(!value('--key').endsWith('/${KEY}') || fs.readFileSync(value('--key'),'utf8')!==${JSON.stringify(KEY_BYTES)} || !value('--bundle').endsWith('.cosign.bundle') || !a.includes('--insecure-ignore-tlog=true') || !a.includes('--offline=true')) throw new Error('wrong key verification');
+    } else if(value('--certificate-identity')!==process.env.FIXTURE_IDENTITY || value('--certificate-oidc-issuer')!=='https://token.actions.githubusercontent.com') throw new Error('wrong signature identity');
+    if(process.env.SIGNATURE_FAILURE) throw new Error('signature rejected');`;
+  const archiveRoot = `gh_2.100.0_${arm ? 'linux_arm64' : platform === 'linux' ? 'linux_amd64' : 'macOS_arm64'}`;
   fs.mkdirSync(path.join(root, archiveRoot, 'bin'), { recursive: true });
   fs.writeFileSync(path.join(root, archiveRoot, 'bin/gh'), '#!/usr/bin/env node\n'+gh);
-  const ghArchive = archiveRoot + (platform === 'linux' ? '.tar.gz' : '.zip');
-  const packed = platform === 'linux'
+  const ghArchive = archiveRoot + (platform !== 'macos' ? '.tar.gz' : '.zip');
+  const packed = platform !== 'macos'
     ? spawnSync('tar', ['-czf', path.join(root, ghArchive), '-C', root, archiveRoot])
     : spawnSync('zip', ['-q', '-r', ghArchive, archiveRoot], { cwd: root });
   assert.equal(packed.status, 0);
-  const cosignAsset = platform === 'linux' ? 'cosign-linux-amd64' : 'cosign-darwin-arm64';
+  const cosignAsset = arm ? 'cosign-linux-arm64' : platform === 'linux' ? 'cosign-linux-amd64' : 'cosign-darwin-arm64';
   fs.writeFileSync(path.join(root, cosignAsset), '#!/usr/bin/env node\n'+cosign);
-  const jqAsset = platform === 'linux' ? 'jq-linux-amd64' : 'jq-macos-arm64';
+  const jqAsset = arm ? 'jq-linux-arm64' : platform === 'linux' ? 'jq-linux-amd64' : 'jq-macos-arm64';
   const jqPath = spawnSync('sh', ['-c', 'command -v jq'], { encoding:'utf8' }).stdout.trim();
   fs.copyFileSync(jqPath, path.join(root, jqAsset));
   // Only the disposable test copy pins the controlled verifier fixture bytes.
   // Production never accepts a verifier override or skips a hash check.
-  const hashes = platform === 'linux' ? [
+  const hashes = arm ? [
+    'ea4e7a581a32ccad6cc7923cb1576ac5859ba4b9a16ab22eb8f8a96e78e2e961',
+    'c5d324e091826b0d7a78eb16fef316450b4eb9aaec045611c08ba06f5e73220a',
+    '8b85c817833814ddca00a144c33705546355afccf0cf39b188f3cdb48b852309'
+  ] : platform === 'linux' ? [
     'e4d4bb4498e8d007abe545b6568926793ace1b6447da598294a610018cb164be',
     '4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71',
     'b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f'
@@ -61,8 +79,11 @@ function fixture(t, platform = 'linux', { version = '1.7.0', signer = 'neverhuma
     assert.ok(source.includes(hashes[i]));
     source = source.replace(hashes[i], sha256(fs.readFileSync(path.join(root, name))));
   }
+  // Pin the fixture release key exactly as install-public-key.sh would.
+  assert.match(source, new RegExp(`^${KEY.replace('.', '\\.')}\\|[0-9a-f]{64}\\|v1\\.7\\.2\\|v1\\.7\\.6$`, 'm'));
+  source = source.replace(new RegExp(`^${KEY.replace('.', '\\.')}\\|[0-9a-f]{64}\\|`, 'gm'), `${KEY}|${sha256(KEY_BYTES)}|`);
   const testInstaller = path.join(root, 'installer.sh'); fs.writeFileSync(testInstaller, source);
-  const env = { ...process.env, PATH: tools + path.delimiter + process.env.PATH, FIXTURE_ROOT: root,
+  const env = { ...process.env, TMPDIR: root, PATH: tools + path.delimiter + process.env.PATH, FIXTURE_ROOT: root,
     GH_TOKEN: 'fixture-credential-must-not-be-used', GITHUB_TOKEN: 'fixture-credential-must-not-be-used',
     FIXTURE_COMMIT: commit, FIXTURE_REPO: signer, FIXTURE_VERSION: version,
     FIXTURE_IDENTITY: `https://github.com/${signer}/.github/workflows/release.yml@refs/tags/v${version}` };
@@ -74,21 +95,183 @@ function fixture(t, platform = 'linux', { version = '1.7.0', signer = 'neverhuma
     const result = spawnSync('tar', ['-czf', path.join(root, asset), '-C', root, stem]);
     assert.equal(result.status, 0);
     fs.writeFileSync(path.join(root, asset + '.sha256'), sha256(fs.readFileSync(path.join(root, asset))) + '  ' + asset + '\n');
-    for (const suffix of ['.sigstore.bundle', '.attestation.jsonl']) fs.writeFileSync(path.join(root, asset + suffix), 'controlled verifier fixture');
+    const companions = signing === 'key' ? ['.cosign.bundle'] : ['.sigstore.bundle', '.attestation.jsonl'];
+    for (const suffix of companions) fs.writeFileSync(path.join(root, asset + suffix), 'controlled verifier fixture');
+    if (signing === 'key') fs.writeFileSync(path.join(root, KEY), KEY_BYTES);
   }
   const fetched = () => { try { return fs.readFileSync(path.join(root, 'fetched.log'), 'utf8'); } catch { return ''; } };
   const run = (...args) => spawnSync('bash', [testInstaller, '--tag', `v${version}`, ...args], { env, encoding: 'utf8' });
   const install = (...args) => run('--verify-only', ...args);
+  // Asynchronous, so an in-process HTTPS server can answer the installer.
   const runAsync = (...args) => new Promise((resolve, reject) => {
-    const child = spawn('bash', [testInstaller, '--tag', `v${version}`, ...args], { env });
+    const child = spawn('bash', [testInstaller, '--tag', `v${version}`, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     child.stdout.on('data', chunk => { stdout += chunk; });
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.once('error', reject);
     child.once('close', status => resolve({ status, stdout, stderr }));
   });
-  return { root, asset, payload, provenance, env, pack, install, run, runAsync, tool, ghArchive, cosignAsset, version, fetched };
+  return { root, asset, payload, provenance, env, pack, install, run, runAsync, tool, ghArchive, cosignAsset, version, fetched, testInstaller };
 }
+test('valid keyless asset requires both exact workflow verification identities', t => {
+  const f = fixture(t); f.pack(); const result = f.install();
+  assert.equal(result.status, 0, result.stderr);
+});
+test('checksum tampering is rejected', t => {
+  const f = fixture(t); f.pack(); fs.appendFileSync(path.join(f.root, f.asset), 'tampered');
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /checksum mismatch/);
+});
+test('provenance commit mismatch is rejected with a matching checksum', t => {
+  const f = fixture(t); f.provenance.commit = '5'.repeat(40); f.pack();
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /attestation identity mismatch/);
+});
+test('embedded lock tampering is rejected', t => {
+  const f = fixture(t); f.payload['family.lock'] = 'different family'; f.pack();
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /lock provenance mismatch/);
+});
+test('failed attestation or signature prevents installation', t => {
+  const f = fixture(t); f.pack();
+  for (const key of ['ATTESTATION_FAILURE', 'SIGNATURE_FAILURE']) {
+    f.env[key] = 'yes'; assert.notEqual(f.install().status, 0); delete f.env[key];
+  }
+});
+test('linked archive payload is rejected before extraction', t => {
+  const f = fixture(t); f.pack(stage => { fs.unlinkSync(path.join(stage, 'jankurai')); fs.symlinkSync('../escape', path.join(stage, 'jankurai')); });
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /unsafe archive entry/);
+});
+test('unexpected archive inventory is rejected', t => {
+  const f = fixture(t); f.pack(stage => fs.writeFileSync(path.join(stage, 'unwanted'), 'data'));
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /archive inventory/);
+});
+
+test('macOS bootstrap extracts the pinned verifier from zip', t => {
+  const f = fixture(t, 'macos'); f.pack(); const result = f.install();
+  assert.equal(result.status, 0, result.stderr);
+});
+test('tampered verifier download is rejected before execution', t => {
+  const f = fixture(t); f.pack(); fs.appendFileSync(path.join(f.root, f.cosignAsset), 'tampered');
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /verification tool checksum mismatch/);
+});
+test('installation atomically replaces an existing binary only after verification', t => {
+  const f = fixture(t); f.pack(); const dir = path.join(f.root, 'installed'); fs.mkdirSync(dir);
+  const installed = path.join(dir, 'jankurai'); fs.writeFileSync(installed, 'existing');
+  for (const key of ['ATTESTATION_FAILURE', 'SIGNATURE_FAILURE']) {
+    f.env[key]='yes'; assert.notEqual(f.run('--install-dir', dir).status, 0);
+    assert.equal(fs.readFileSync(installed, 'utf8'), 'existing'); delete f.env[key];
+  }
+  f.payload.jankurai = '#!/bin/sh\nprintf "jankurai 1.6.0\\n"\n'; f.pack();
+  assert.notEqual(f.run('--install-dir', dir).status, 0); assert.equal(fs.readFileSync(installed, 'utf8'), 'existing');
+  f.payload.jankurai = '#!/bin/sh\nexit 1\n'; f.pack();
+  assert.notEqual(f.run('--install-dir', dir).status, 0); assert.equal(fs.readFileSync(installed, 'utf8'), 'existing');
+  f.payload.jankurai = `#!/bin/sh\nprintf "jankurai ${f.version}\\n"\n`; f.pack();
+  const result = f.run('--install-dir', dir); assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(installed, 'utf8'), f.payload.jankurai);
+  assert.deepEqual(fs.readdirSync(dir), ['jankurai']);
+});
+
+// Releases up to v1.7.1 were signed before the hub was renamed, so their
+// certificates name neverhuman/jankurai; they keep that keyless path exactly.
+for (const [version, repo] of [['1.7.1', undefined], ['1.7.0', 'neverhuman/jankurai'], ['1.7.1', 'neverhuman/jankurai-audit']]) {
+  test(`v${version} from ${repo ?? 'the default repository'} verifies under the pre-rename keyless identity`, t => {
+    const f = fixture(t, 'linux', { version, signer: 'neverhuman/jankurai' }); f.pack();
+    const result = repo ? f.install('--repo', repo) : f.install();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(f.fetched(), /cli\/cli\/releases/);
+    assert.match(f.fetched(), /\.sigstore\.bundle/);
+  });
+}
+test('v1.7.1 signed under the renamed identity is rejected', t => {
+  const f = fixture(t, 'linux', { version: '1.7.1', signer: 'neverhuman/jankurai-audit' }); f.pack();
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /wrong signature identity/);
+});
+test('provenance naming the other hub repository is rejected', t => {
+  const f = fixture(t); f.provenance.repository = 'https://github.com/neverhuman/jankurai-audit'; f.pack();
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /release provenance mismatch/);
+});
+test('another repository is verified as itself at a keyless version', t => {
+  const f = fixture(t, 'linux', { version: '1.7.1', signer: 'example/fork' }); f.pack();
+  const result = f.install('--repo', 'example/fork'); assert.equal(result.status, 0, result.stderr);
+});
+
+// v1.7.2 and later: checksum plus a key signature against the pinned key, no attestation.
+const keyed = (t, platform = 'linux') => fixture(t, platform, { version: '1.7.2' });
+test('v1.7.2 verifies with the pinned release key and never fetches GitHub CLI or attestations', t => {
+  const f = keyed(t); f.pack(); const result = f.install();
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(f.fetched(), /cli\/cli|attestation|sigstore\.bundle/);
+  assert.match(f.fetched(), /\.cosign\.bundle/);
+  assert.match(f.fetched(), new RegExp(`/v1\\.7\\.2/${KEY.replace('.', '\\.')}`));
+});
+test('v1.7.2 under the old repository name still verifies with the release key', t => {
+  const f = keyed(t); f.pack();
+  const result = f.install('--repo', 'neverhuman/jankurai'); assert.equal(result.status, 0, result.stderr);
+});
+test('v1.7.2 key path on macOS', t => {
+  const f = keyed(t, 'macos'); f.pack(); const result = f.install();
+  assert.equal(result.status, 0, result.stderr);
+});
+test('key path: tampered asset is rejected', t => {
+  const f = keyed(t); f.pack(); fs.appendFileSync(path.join(f.root, f.asset), 'tampered');
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /checksum mismatch/);
+});
+test('key path: failed signature prevents installation', t => {
+  const f = keyed(t); f.pack(); f.env.SIGNATURE_FAILURE = 'yes';
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /release signature verification failed/);
+});
+test('key path: a downloaded key that does not match the pin is rejected', t => {
+  const f = keyed(t); f.pack(); fs.writeFileSync(path.join(f.root, KEY), 'attacker key\n');
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /does not match its pin/);
+});
+test('key path: a missing signature bundle is rejected', t => {
+  const f = keyed(t); f.pack(); fs.unlinkSync(path.join(f.root, f.asset + '.cosign.bundle'));
+  const result = f.install(); assert.notEqual(result.status, 0);
+});
+test('key path: keyless-only assets for v1.7.2 are rejected', t => {
+  const f = keyed(t); f.pack(); fs.unlinkSync(path.join(f.root, f.asset + '.cosign.bundle'));
+  for (const suffix of ['.sigstore.bundle', '.attestation.jsonl']) fs.writeFileSync(path.join(f.root, f.asset + suffix), 'keyless');
+  assert.notEqual(f.install().status, 0);
+});
+test('key path: v1 provenance or a different tag is rejected', t => {
+  const f = keyed(t); f.provenance.schema = 'jankurai.release/v1'; f.pack();
+  assert.match(f.install().stderr, /release provenance mismatch/);
+  f.provenance.schema = 'jankurai.release/v2'; f.provenance.tag = 'v1.7.3'; f.pack();
+  assert.match(f.install().stderr, /release provenance mismatch/);
+});
+test('key path: embedded lock tampering is rejected', t => {
+  const f = keyed(t); f.payload['family.lock'] = 'different family'; f.pack();
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /lock provenance mismatch/);
+});
+test('an unprovisioned (all-zero) key pin refuses every key-signed tag', t => {
+  const f = keyed(t); f.pack();
+  const source = fs.readFileSync(f.testInstaller, 'utf8').replace(/^(jankurai-release-2026\.pub\|)[0-9a-f]{64}\|/m, `$1${'0'.repeat(64)}|`);
+  fs.writeFileSync(f.testInstaller, source);
+  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /not provisioned/);
+});
+test('rotation: each tag selects exactly the key whose range covers it', t => {
+  const f = keyed(t); f.pack();
+  const source = fs.readFileSync(f.testInstaller, 'utf8');
+  // Close the 2026 key at v1.7.1 so nothing covers v1.7.2.
+  fs.writeFileSync(f.testInstaller, source.replace(/^(jankurai-release-2026\.pub\|[0-9a-f]{64}\|v1\.7\.2\|v1\.7\.6)$/m, 'jankurai-release-2026.pub|' + sha256(KEY_BYTES) + '|v1.7.2|v1.7.1'));
+  assert.match(f.install().stderr, /no release signing key covers v1\.7\.2/);
+  // Overlapping ranges are refused rather than guessed.
+  fs.writeFileSync(f.testInstaller, source.replace(/^(jankurai-release-2026\.pub\|[0-9a-f]{64}\|v1\.7\.2\|v1\.7\.6)$/m, '$1\nnext.pub|' + '1'.repeat(64) + '|v1.7.0|v1.7.6'));
+  assert.match(f.install().stderr, /more than one release signing key covers v1\.7\.2/);
+});
+// Bounded download retry, identical to the jankurai-action copy of this installer:
+// up to 4 attempts, 15s connect timeout, 60s per attempt, the caller's curl
+// configuration ignored, and HTTPS-only redirects.
+test('every download goes through the bounded, HTTPS-only download helper', () => {
+  const source = fs.readFileSync(installer, 'utf8');
+  const helper = /^download\(\) \{\n([\s\S]*?)^\}$/m.exec(source)?.[1] ?? '';
+  for (const flag of ['--disable', "--proto '=https'", "--proto-redir '=https'", '--tlsv1.2', '-fsSL',
+    '--connect-timeout 15', '--max-time 60', '--retry 3', '--retry-all-errors', '--retry-delay 1', '--retry-max-time 180']) {
+    assert.ok(helper.includes(flag), `download() lacks ${flag}`);
+  }
+  // The only curl invocation is the helper's; every transfer calls download().
+  const calls = source.split('\n').filter(line => /(^|[\s;|&(])curl\s+-/.test(line) && !line.trim().startsWith('#'));
+  assert.deepEqual(calls.map(line => line.trim()), [helper.split('\n').find(line => /\bcurl\s+-/.test(line)).trim()]);
+  assert.ok((source.match(/^\s+download "/gm) ?? []).length >= 2, 'transfers call download()');
+});
 
 // Exercise the actual curl transfer/retry behavior against local HTTPS. Only
 // this fixture rewrites download destinations and trusts its ephemeral test CA.
@@ -160,9 +343,11 @@ test('actual HTTPS exhaustion preserves the installed binary and removes partial
   const dir = path.join(f.root, 'installed'); fs.mkdirSync(dir);
   const installed = path.join(dir, 'jankurai');
   fs.writeFileSync(installed, 'preserved binary', { mode: 0o750 });
+  // Set the starting permissions explicitly even when the runner has a restrictive umask.
+  fs.chmodSync(installed, 0o750);
   const result = await f.runAsync('--install-dir', dir);
   assert.notEqual(result.status, 0);
-  assert.equal(counts.get(f.ghArchive), 4);
+  assert.equal(counts.get(f.asset), 4);
   assert.equal(counts.size, 1);
   assert.equal(fs.readFileSync(installed, 'utf8'), 'preserved binary');
   assert.equal(fs.statSync(installed).mode & 0o777, 0o750);
@@ -178,92 +363,42 @@ test('successful HTTPS with tampered verifier bytes fails without retrying verif
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /verification tool checksum mismatch/);
   assert.equal(counts.get(f.cosignAsset), 1);
-  assert.equal(counts.has(f.asset), false);
+  assert.equal(counts.get(f.asset), 1);
+  assert.equal(counts.has('jq-linux-amd64'), false);
   assert.deepEqual(fs.readdirSync(f.env.TMPDIR), []);
 });
-test('valid asset requires both exact workflow verification identities', t => {
-  const f = fixture(t); f.pack(); const result = f.install();
-  assert.equal(result.status, 0, result.stderr);
-});
-test('checksum tampering is rejected', t => {
-  const f = fixture(t); f.pack(); fs.appendFileSync(path.join(f.root, f.asset), 'tampered');
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /checksum mismatch/);
-});
-test('provenance commit mismatch is rejected with a matching checksum', t => {
-  const f = fixture(t); f.provenance.commit = '5'.repeat(40); f.pack();
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /attestation identity mismatch/);
-});
-test('embedded lock tampering is rejected', t => {
-  const f = fixture(t); f.payload['family.lock'] = 'different family'; f.pack();
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /lock provenance mismatch/);
-});
-test('failed attestation or signature prevents installation', t => {
-  const f = fixture(t); f.pack();
-  for (const key of ['ATTESTATION_FAILURE', 'SIGNATURE_FAILURE']) {
-    f.env[key] = 'yes'; assert.notEqual(f.install().status, 0); delete f.env[key];
-  }
-});
-test('linked archive payload is rejected before extraction', t => {
-  const f = fixture(t); f.pack(stage => { fs.unlinkSync(path.join(stage, 'jankurai')); fs.symlinkSync('../escape', path.join(stage, 'jankurai')); });
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /unsafe archive entry/);
-});
-test('unexpected archive inventory is rejected', t => {
-  const f = fixture(t); f.pack(stage => fs.writeFileSync(path.join(stage, 'unwanted'), 'data'));
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /archive inventory/);
-});
 
-test('macOS bootstrap extracts the pinned verifier from zip', t => {
-  const f = fixture(t, 'macos'); f.pack(); const result = f.install();
-  assert.equal(result.status, 0, result.stderr);
-});
-test('tampered verifier download is rejected before execution', t => {
-  const f = fixture(t); f.pack(); fs.appendFileSync(path.join(f.root, f.cosignAsset), 'tampered');
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /verification tool checksum mismatch/);
-});
-test('installation atomically replaces an existing binary only after verification', t => {
-  const f = fixture(t); f.pack(); const dir = path.join(f.root, 'installed'); fs.mkdirSync(dir);
-  const installed = path.join(dir, 'jankurai'); fs.writeFileSync(installed, 'existing');
-  for (const key of ['ATTESTATION_FAILURE', 'SIGNATURE_FAILURE']) {
-    f.env[key]='yes'; assert.notEqual(f.run('--install-dir', dir).status, 0);
-    assert.equal(fs.readFileSync(installed, 'utf8'), 'existing'); delete f.env[key];
-  }
-  f.payload.jankurai = '#!/bin/sh\nprintf "jankurai 1.6.0\\n"\n'; f.pack();
-  assert.notEqual(f.run('--install-dir', dir).status, 0); assert.equal(fs.readFileSync(installed, 'utf8'), 'existing');
-  f.payload.jankurai = '#!/bin/sh\nexit 1\n'; f.pack();
-  assert.notEqual(f.run('--install-dir', dir).status, 0); assert.equal(fs.readFileSync(installed, 'utf8'), 'existing');
-  f.payload.jankurai = `#!/bin/sh\nprintf "jankurai ${f.version}\\n"\n`; f.pack();
-  const result = f.run('--install-dir', dir); assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.readFileSync(installed, 'utf8'), f.payload.jankurai);
-  assert.deepEqual(fs.readdirSync(dir), ['jankurai']);
-});
-
-// Releases up to v1.7.1 were signed before the hub was renamed, so their
-// certificates name neverhuman/jankurai; later tags verify as the renamed hub.
-for (const [version, repo] of [['1.7.1', undefined], ['1.7.0', 'neverhuman/jankurai'], ['1.7.1', 'neverhuman/jankurai-audit']]) {
-  test(`v${version} from ${repo ?? 'the default repository'} verifies under the pre-rename identity`, t => {
-    const f = fixture(t, 'linux', { version, signer: 'neverhuman/jankurai' }); f.pack();
-    const result = repo ? f.install('--repo', repo) : f.install();
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(f.fetched(), /\.sigstore\.bundle/);
+for (const platform of ['linux', 'linux-arm64', 'macos']) {
+  test(`v1.8.0 on ${platform} requires published assets and a pinned signature`, t => {
+    const f = fixture(t, platform, { version: '1.8.0' });
+    const dir = path.join(f.root, 'installed');
+    const installed = path.join(dir, 'jankurai');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(installed, 'previous');
+    const install = () => f.run('--install-dir', dir);
+    const unavailable = install();
+    assert.notEqual(unavailable.status, 0);
+    assert.match(unavailable.stderr, /release asset unavailable for v1\.8\.0/);
+    assert.deepEqual(f.fetched().trim().split('\n').map(url => path.basename(url)), [f.asset + '.sha256']);
+    assert.equal(fs.readFileSync(installed, 'utf8'), 'previous');
+    f.pack();
+    f.env.SIGNATURE_FAILURE = 'yes';
+    const rejected = install();
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /release signature verification failed/);
+    assert.equal(fs.readFileSync(installed, 'utf8'), 'previous');
+    delete f.env.SIGNATURE_FAILURE;
+    const valid = install();
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.equal(fs.readFileSync(installed, 'utf8'), f.payload.jankurai);
+    assert.doesNotMatch(f.fetched(), /cli\/cli|attestation|sigstore\.bundle/);
   });
 }
-test('v1.7.1 signed under the renamed identity is rejected', t => {
-  const f = fixture(t, 'linux', { version: '1.7.1', signer: 'neverhuman/jankurai-audit' }); f.pack();
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /wrong signature identity/);
-});
-test('v1.7.2 requested under the old repository name verifies under the renamed identity', t => {
-  const f = fixture(t, 'linux', { version: '1.7.2', signer: 'neverhuman/jankurai-audit' }); f.pack();
-  const result = f.install('--repo', 'neverhuman/jankurai'); assert.equal(result.status, 0, result.stderr);
-});
-test('v1.7.2 signed under the pre-rename identity is rejected', t => {
-  const f = fixture(t, 'linux', { version: '1.7.2', signer: 'neverhuman/jankurai' }); f.pack();
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /wrong signature identity/);
-});
-test('provenance naming the other hub repository is rejected', t => {
-  const f = fixture(t); f.provenance.repository = 'https://github.com/neverhuman/jankurai-audit'; f.pack();
-  const result = f.install(); assert.notEqual(result.status, 0); assert.match(result.stderr, /release provenance mismatch/);
-});
-test('another repository is verified as itself', t => {
-  const f = fixture(t, 'linux', { version: '1.7.2', signer: 'example/fork' }); f.pack();
-  const result = f.install('--repo', 'example/fork'); assert.equal(result.status, 0, result.stderr);
+
+test('unreviewed key ranges and prerelease aliases fail before downloading', t => {
+  const f = fixture(t);
+  for (const tag of ['v1.7.7', 'v1.8.1', 'v1.8.0-rc1', 'v1.08.0', 'v1.8.0.1']) {
+    assert.notEqual(f.install('--tag', tag).status, 0);
+  }
+  assert.equal(f.fetched(), '');
 });
